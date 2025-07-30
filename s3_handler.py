@@ -94,6 +94,60 @@ class S3Handler:
             logger.error(f"Unexpected error: {e}")
             return []
     
+    def list_videos_in_bucket(self, bucket_name: str, max_files: int = 100) -> List[Dict]:
+        """
+        List video files in a specific S3 bucket
+        
+        Args:
+            bucket_name: Name of the S3 bucket
+            max_files: Maximum number of files to return
+            
+        Returns:
+            List of dictionaries with file information
+        """
+        try:
+            logger.info(f"Listing videos in bucket: {bucket_name}")
+            
+            # Use S3 client to list objects
+            response = self.s3_client.list_objects_v2(
+                Bucket=bucket_name,
+                MaxKeys=max_files
+            )
+            
+            # Check if bucket has any files
+            if 'Contents' not in response:
+                logger.warning(f"No files found in bucket: {bucket_name}")
+                return []
+            
+            # Filter for video files only
+            video_extensions = {'.mp4', '.avi', '.mov', '.mkv', '.webm', '.flv'}
+            video_files = []
+            
+            for obj in response['Contents']:
+                file_key = obj['Key']
+                file_extension = Path(file_key).suffix.lower()
+                
+                # Only include video files
+                if file_extension in video_extensions:
+                    video_files.append({
+                        'key': file_key,
+                        'filename': Path(file_key).name,
+                        'size': obj['Size'],
+                        'last_modified': obj['LastModified'],
+                        'extension': file_extension
+                    })
+            
+            logger.info(f"Found {len(video_files)} video files")
+            return video_files
+            
+        except ClientError as e:
+            logger.error(f"Error listing video files in bucket {bucket_name}: {e}")
+            return []
+        except Exception as e:
+            logger.error(f"Unexpected error: {e}")
+            return []
+
+
     def download_file_from_s3(self, bucket_name: str, s3_key: str) -> Optional[Path]:
         """
         Download a file from S3 to local temporary storage
@@ -239,13 +293,21 @@ class S3Handler:
             MIME type string
         """
         content_types = {
+            #image types
             '.jpg': 'image/jpeg',
             '.jpeg': 'image/jpeg',
             '.png': 'image/png',
             '.webp': 'image/webp',
             '.tiff': 'image/tiff',
             '.tif': 'image/tiff',
-            '.bmp': 'image/bmp'
+            '.bmp': 'image/bmp',
+            #video types
+            '.mp4': 'video/mp4',
+            '.avi': 'video/x-msvideo',
+            '.mov': 'video/quicktime',
+            '.mkv': 'video/x-matroska',
+            '.webm': 'video/webm',
+            '.flv': 'video/x-flv'
         }
         
         return content_types.get(file_extension.lower())

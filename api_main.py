@@ -14,6 +14,7 @@ from s3_handler import S3Handler
 sys.path.insert(0, str(Path(__file__).parent))
 from services.compression_service import CompressionService
 from compressors.Image_compressor import ImageCompressor
+from compressors.video_compressor import VideoCompressor
 
 #logging
 logging.basicConfig(level=logging.INFO)
@@ -32,7 +33,7 @@ config = Config()
 # Initialize compression service
 compression_service = CompressionService(output_dir="temp_compressed")
 image_compressor = ImageCompressor(output_dir="temp_compressed")
-
+video_compressor = VideoCompressor(output_dir="temp_compressed")
 # Initialize S3 handler (this will be created when first endpoint is called)
 s3_handler = None
 
@@ -52,16 +53,22 @@ def get_s3_handler():
 async def root():
     """Root endpoint with API information"""
     return {
-        "message": "MammalWeb Image Processing API", 
+        "message": "MammalWeb Image & Video Processing API",
         "status": "running",
         "version": "1.0.0",
         "source_bucket": config.SOURCE_BUCKET,
         "dest_bucket": config.DEST_BUCKET,
         "endpoints": {
             "health": "/health",
+            #image endpoints
             "list_images": "/images/list",
             "process_image": "/images/process/{image_key}",
             "batch_process": "/images/batch-process",
+            "compression_stats": "/compression/stats",
+            # Video endpoints
+            "list_videos": "/videos/list",
+            "process_video": "/videos/process/{video_key}",
+            "batch_process_videos": "/videos/batch-process",
             "compression_stats": "/compression/stats"
         }
     }
@@ -470,6 +477,262 @@ async def apply_compression(input_file: Path, quality: str) -> Optional[Path]:
             
     except Exception as e:
         logger.error(f"Error in compression: {e}")
+        return None
+
+
+#video API endpoints
+#video file listing
+@app.get("/videos/list")
+async def list_videos(
+    max_files: int = Query(50, description="Maximum number of files to return", ge=1, le=1000),
+    file_type: Optional[str] = Query(None, description="Filter by file extension (e.g., mp4, avi)")
+):
+    """List all video files in the source S3 bucket"""
+    try:
+        logger.info(f"Listing videos (max: {max_files}, type: {file_type})")
+        
+        s3 = get_s3_handler()
+        files = s3.list_videos_in_bucket(config.SOURCE_BUCKET, max_files=max_files)
+        
+        # Filter by file type if specified
+        if file_type:
+            file_extension = f".{file_type.lower().lstrip('.')}"
+            files = [f for f in files if f['extension'] == file_extension]
+        
+        return {
+            "success": True,
+            "bucket": config.SOURCE_BUCKET,
+            "total_files": len(files),
+            "max_requested": max_files,
+            "file_type_filter": file_type,
+            "files": files
+        }
+        
+    except Exception as e:
+        logger.error(f"Error listing videos: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to list videos: {str(e)}")
+
+#process single video
+@app.post("/videos/process/{video_key:path}")
+async def process_single_video(
+    video_key: str,
+    background_tasks: BackgroundTasks,
+    compress: bool = Query(True, description="Whether to compress the video"),
+    quality: str = Query("medium", description="Compression quality: low, medium, high")
+):
+    """Process a single video: download, optionally compress, upload"""
+    try:
+        logger.info(f"Processing video: {video_key}")
+        
+        s3 = get_s3_handler()
+        
+        # Validate quality parameter
+        if quality not in ["low", "medium", "high"]:
+            raise HTTPException(status_code=400, detail="Quality must be 'low', 'medium', or 'high'")
+        
+        # Check if file exists in source bucket
+        if not s3.file_exists_in_s3(config.SOURCE_BUCKET, video_key):
+            raise HTTPException(status_code=404, detail=f"Video not found: {video_key}")
+        
+        # Check if already processed
+        dest_key = f"compressed/{video_key}" if compress else f"copied/{video_key}"
+        if s3.file_exists_in_s3(config.DEST_BUCKET, dest_key):
+            return {
+                "success": True,
+                "message": "Video already processed",
+                "source_key": video_key,
+                "dest_key": dest_key,
+                "action": "skipped",
+                "compressed": compress
+            }
+        
+        # Add background task for processing
+        background_tasks.add_task(
+            process_video_background,
+            video_key, compress, quality
+        )
+        
+        return {
+            "success": True,
+            "message": "Video processing started",
+            "source_key": video_key,
+            "dest_key": dest_key,
+            "action": "processing",
+            "compressed": compress,
+            "quality": quality
+        }
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error processing video {video_key}: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to process video: {str(e)}")
+
+
+#batch process videos
+@app.post("/videos/batch-process")
+async def batch_process_videos(
+    background_tasks: BackgroundTasks,
+    max_files: int = Query(10, description="Maximum number of files to process", ge=1, le=50),
+    file_type: Optional[str] = Query(None, description="Filter by file extension"),
+    compress: bool = Query(True, description="Whether to compress videos"),
+    quality: str = Query("medium", description="Compression quality")
+):
+    """Process multiple videos in batch"""
+    try:
+        logger.info(f"Starting video batch processing (max: {max_files}, type: {file_type})")
+        
+        # Validate quality parameter
+        if quality not in ["low", "medium", "high"]:
+            raise HTTPException(status_code=400, detail="Quality must be 'low', 'medium', or 'high'")
+        
+        s3 = get_s3_handler()
+        
+        # Get list of files to process
+        files = s3.list_videos_in_bucket(config.SOURCE_BUCKET, max_files=max_files)
+        
+        # Filter by file type if specified
+        if file_type:
+            file_extension = f".{file_type.lower().lstrip('.')}"
+            files = [f for f in files if f['extension'] == file_extension]
+        
+        if not files:
+            return {
+                "success": True,
+                "message": "No video files found to process",
+                "files_found": 0,
+                "files_queued": 0
+            }
+        
+        # Filter out already processed files
+        files_to_process = []
+        for file in files:
+            dest_key = f"compressed/{file['key']}" if compress else f"copied/{file['key']}"
+            if not s3.file_exists_in_s3(config.DEST_BUCKET, dest_key):
+                files_to_process.append(file['key'])
+        
+        # Add background tasks for each file
+        for video_key in files_to_process:
+            background_tasks.add_task(
+                process_video_background,
+                video_key, compress, quality
+            )
+        
+        return {
+            "success": True,
+            "message": f"Video batch processing started for {len(files_to_process)} files",
+            "files_found": len(files),
+            "files_queued": len(files_to_process),
+            "files_already_processed": len(files) - len(files_to_process),
+            "compress": compress,
+            "quality": quality
+        }
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error in video batch processing: {e}")
+        raise HTTPException(status_code=500, detail=f"Video batch processing failed: {str(e)}")
+
+
+
+async def process_video_background(video_key: str, compress: bool, quality: str):
+    """Background task to process a video with compression"""
+    try:
+        logger.info(f"Background video processing: {video_key}")
+        
+        s3 = get_s3_handler()
+        
+        # Download from source bucket
+        logger.info(f"Downloading {video_key}...")
+        temp_file = s3.download_file_from_s3(config.SOURCE_BUCKET, video_key)
+        
+        if not temp_file:
+            logger.error(f"Failed to download {video_key}")
+            return
+        
+        processed_file = temp_file
+        original_size = temp_file.stat().st_size
+        
+        # Apply compression if requested
+        if compress:
+            logger.info(f"Compressing {video_key} with {quality} quality...")
+            
+            try:
+                # Use video compression logic
+                compressed_file = await apply_video_compression(temp_file, quality)
+                
+                if compressed_file and compressed_file.exists():
+                    processed_file = compressed_file
+                    compressed_size = compressed_file.stat().st_size
+                    compression_ratio = (1 - compressed_size / original_size) * 100 if original_size > 0 else 0
+                    
+                    logger.info(f"Video compression successful:")
+                    logger.info(f"  Original: {original_size:,} bytes")
+                    logger.info(f"  Compressed: {compressed_size:,} bytes")
+                    logger.info(f"  Reduction: {compression_ratio:.1f}%")
+                else:
+                    logger.warning(f"Video compression failed, using original file")
+                    processed_file = temp_file
+                    
+            except Exception as e:
+                logger.error(f"Video compression error for {video_key}: {e}")
+                logger.info("Using original file instead")
+                processed_file = temp_file
+        
+        # Upload to destination bucket
+        dest_key = f"compressed/{video_key}" if compress else f"copied/{video_key}"
+        logger.info(f"Uploading to {dest_key}...")
+        
+        upload_success = s3.upload_file_to_s3(processed_file, config.DEST_BUCKET, dest_key)
+        
+        if upload_success:
+            logger.info(f"Successfully processed video {video_key}")
+            
+            # Log final statistics
+            final_size = processed_file.stat().st_size
+            if compress and final_size != original_size:
+                ratio = (1 - final_size / original_size) * 100
+                logger.info(f"Final compression ratio: {ratio:.1f}%")
+        else:
+            logger.error(f"Failed to upload {video_key}")
+        
+        # Cleanup temporary files
+        s3.cleanup_temp_file(temp_file)
+        if processed_file != temp_file:
+            s3.cleanup_temp_file(processed_file)
+            
+    except Exception as e:
+        logger.error(f"Background video processing failed for {video_key}: {e}")
+
+async def apply_video_compression(input_file: Path, quality: str) -> Optional[Path]:
+    """Apply compression to a video file"""
+    try:
+        # Adjust compression settings based on quality level
+        if quality == "low":
+            video_compressor.config.VIDEO_CRF = 28
+            video_compressor.config.FFMPEG_VIDEO_PRESET = "fast"
+        elif quality == "medium":
+            video_compressor.config.VIDEO_CRF = 23
+            video_compressor.config.FFMPEG_VIDEO_PRESET = "medium"
+        elif quality == "high":
+            video_compressor.config.VIDEO_CRF = 18
+            video_compressor.config.FFMPEG_VIDEO_PRESET = "slow"
+        
+        logger.info(f"Applying {quality} quality video compression")
+        
+        # Use existing video compression service
+        compressed_path = video_compressor.compress(input_file)
+        
+        if compressed_path and compressed_path.exists():
+            logger.info(f"Video compression completed: {compressed_path}")
+            return compressed_path
+        else:
+            logger.warning("Video compression returned no result")
+            return None
+            
+    except Exception as e:
+        logger.error(f"Error in video compression: {e}")
         return None
 
 if __name__ == "__main__":
