@@ -7,7 +7,7 @@ from typing import Optional, List, Dict
 from botocore.exceptions import ClientError, NoCredentialsError
 from config import Config
 
-# Set up logging so we can see what's happening
+# Set up logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
