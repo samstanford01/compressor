@@ -738,3 +738,8 @@ async def apply_video_compression(input_file: Path, quality: str) -> Optional[Pa
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
+
+
+#run the API with:
+# uvicorn api_main:app --reload --host
+# http://localhost:8000/docs
