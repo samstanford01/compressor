@@ -1,0 +1,45 @@
+version: "3.8"
+
+services:
+  mammalweb-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000" # Map host port 8000 to container port 8000
+    environment:
+      # Environment variables from  .env file
+      - AWS_REGION=${AWS_REGION:-eu-west-1}
+      - SOURCE_BUCKET=${SOURCE_BUCKET:-mammalweb-original-images}
+      - DEST_BUCKET=${DEST_BUCKET:-mammalweb-compressed-images}
+    env_file:
+      - .env # Load environment variables
+    volumes:
+      # Mount directories for persistent storage during development
+      - ./temp_compressed:/app/temp_compressed
+      - ./temp_input:/app/temp_input
+      - ./temp_output:/app/temp_output
+      - .:/app # Mount current directory for live code reloading
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  mammalweb-test:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: python -m pytest tests/ -v
+    environment:
+      - TESTING=true
+    env_file:
+      - .env
+    profiles:
+      - testing # Only run when requested
+
+
+#build the images and start the containers
+#docker compose up --build
